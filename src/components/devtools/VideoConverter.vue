@@ -3,6 +3,11 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { FFmpeg } from '@ffmpeg/ffmpeg'
 import { fetchFile, toBlobURL } from '@ffmpeg/util'
 import { useToast } from '@/composables/useToast'
+import {
+  inspectWebpMetadata,
+  decodeWebpToPngFrames,
+  buildConcatManifest
+} from './video/webpUtils'
 
 const { showToast } = useToast()
 
@@ -33,6 +38,9 @@ export interface VideoItem {
   trimEnabled: boolean
   trimStart: number
   trimEnd: number
+  isAnimatedImage: boolean
+  hasNoAudio: boolean
+  frameCount?: number
   status: 'idle' | 'converting' | 'done' | 'error'
   progress: number
   convertedBlob?: Blob
@@ -50,6 +58,7 @@ const VIDEO_FORMATS: VideoFormatDef[] = [
   { value: 'avi', label: 'AVI (Xvid)', ext: '.avi', mime: 'video/x-msvideo', category: 'video', icon: '📼', desc: 'Standard Windows legacy container' },
   // Animation
   { value: 'gif', label: 'GIF Animation', ext: '.gif', mime: 'image/gif', category: 'animation', icon: '🎞️', desc: 'High-quality 2-pass palette animated GIF' },
+  { value: 'webp', label: 'WebP Animation', ext: '.webp', mime: 'image/webp', category: 'animation', icon: '🖼️', desc: 'Crisp animated WebP with alpha & smaller size than GIF' },
   // Audio Extraction
   { value: 'mp3', label: 'MP3 Audio', ext: '.mp3', mime: 'audio/mpeg', category: 'audio', icon: '🎵', desc: 'Extract track to universal MP3 audio' },
   { value: 'wav', label: 'WAV Lossless', ext: '.wav', mime: 'audio/wav', category: 'audio', icon: '🔊', desc: 'Uncompressed CD-quality PCM audio' },
@@ -90,7 +99,8 @@ const formatFileSize = (bytes?: number): string => {
 
 // Format Time (seconds to mm:ss or hh:mm:ss)
 const formatTime = (seconds: number): string => {
-  if (!seconds || isNaN(seconds)) return '00:00'
+  if (!seconds || isNaN(seconds) || seconds <= 0) return '00:00'
+  if (seconds < 1) return `${seconds.toFixed(1)}s`
   const s = Math.floor(seconds)
   const hrs = Math.floor(s / 3600)
   const mins = Math.floor((s % 3600) / 60)
@@ -124,9 +134,14 @@ const ensureEngine = async (): Promise<FFmpeg> => {
 
     // Listen to progress
     ffmpeg.on('progress', ({ progress }) => {
-      const current = selectedItem.value
+      const current = queue.value.find(i => i.status === 'converting') || selectedItem.value
       if (current && current.status === 'converting') {
-        const pct = Math.min(99, Math.max(1, Math.round(progress > 1 ? progress : progress * 100)))
+        const normalized = Math.max(0, Math.min(1, progress > 1 ? progress / 100 : progress))
+        const isWebpInput = current.originalExt === 'webp' || current.file.type === 'image/webp'
+        const rawPct = isWebpInput
+          ? 35 + Math.round(normalized * 64)
+          : Math.round(normalized * 99)
+        const pct = Math.min(99, Math.max(current.progress, rawPct, 1))
         current.progress = pct
       }
     })
@@ -172,23 +187,28 @@ const ensureEngine = async (): Promise<FFmpeg> => {
 
 // Add Video Files to Queue
 const addFiles = (files: FileList | File[]) => {
-  const allowedExts = /\.(mp4|mov|webm|mkv|avi|flv|wmv|m4v|ts|3gp|ogv|gif)$/i
+  const allowedExts = /\.(mp4|mov|webm|mkv|avi|flv|wmv|m4v|ts|3gp|ogv|gif|webp)$/i
   let count = 0
 
   Array.from(files).forEach((file) => {
-    if (!file.type.startsWith('video/') && !file.name.match(allowedExts)) {
+    const isSupportedType =
+      file.type.startsWith('video/') ||
+      file.type === 'image/webp' ||
+      file.type === 'image/gif'
+    if (!isSupportedType && !file.name.match(allowedExts)) {
       return
     }
 
     const extMatch = file.name.match(/\.([a-z0-9]+)$/i)
     const ext = (extMatch && extMatch[1]) ? extMatch[1].toLowerCase() : 'mp4'
     const previewUrl = URL.createObjectURL(file)
+    const isWebp = ext === 'webp' || file.type === 'image/webp'
+    const isAnimatedImage = isWebp || ext === 'gif' || file.type === 'image/gif'
 
     // Suggest logical default target format
     let defaultTarget = 'mp4'
     if (ext === 'mp4') defaultTarget = 'webm'
-    else if (ext === 'webm') defaultTarget = 'mp4'
-    else if (ext === 'mov') defaultTarget = 'mp4'
+    else if (ext === 'webm' || ext === 'mov' || isAnimatedImage) defaultTarget = 'mp4'
 
     const newItem: VideoItem = {
       id: `${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
@@ -203,10 +223,12 @@ const addFiles = (files: FileList | File[]) => {
       targetFormat: defaultTarget,
       quality: 'balanced',
       resolution: 'original',
-      audioMode: 'keep',
+      audioMode: isAnimatedImage ? 'mute' : 'keep',
       trimEnabled: false,
       trimStart: 0,
       trimEnd: 0,
+      isAnimatedImage,
+      hasNoAudio: isAnimatedImage,
       status: 'idle',
       progress: 0
     }
@@ -217,12 +239,49 @@ const addFiles = (files: FileList | File[]) => {
     if (!selectedItemId.value) {
       selectedItemId.value = newItem.id
     }
+
+    if (isWebp) {
+      void file.arrayBuffer().then((buf) => {
+        const meta = inspectWebpMetadata(buf)
+        const target = queue.value.find(i => i.id === newItem.id)
+        if (!target || !meta.isValidWebp) return
+
+        if (meta.width > 0 && !target.width) target.width = meta.width
+        if (meta.height > 0 && !target.height) target.height = meta.height
+        target.frameCount = meta.frameCount
+
+        if (meta.isAnimated && meta.durationSeconds > 0) {
+          target.duration = Number(meta.durationSeconds.toFixed(2))
+          if (!target.trimEnd || target.trimEnd === 0) {
+            target.trimEnd = target.duration
+          }
+        }
+      }).catch(() => {})
+    }
   })
 
   if (count > 0) {
-    showToast(`${count} video${count > 1 ? 's' : ''} added to Video Studio`, 'success')
+    showToast(`${count} file${count > 1 ? 's' : ''} added to Video Studio`, 'success')
   } else {
-    showToast('Please select valid video files (MP4, MOV, WebM, MKV, AVI, etc.)', 'error')
+    showToast('Please select valid video or animation files (MP4, MOV, WebM, MKV, AVI, WebP, GIF, etc.)', 'error')
+  }
+}
+
+// Image Preview Loaded Metadata (WebP / GIF)
+const onImagePreviewLoad = (item: VideoItem, e: Event) => {
+  const img = e.target as HTMLImageElement
+  if (img) {
+    if (!item.width && img.naturalWidth) item.width = img.naturalWidth
+    if (!item.height && img.naturalHeight) item.height = img.naturalHeight
+  }
+}
+
+// Target Format Selector (guards remux preset on animated images / animation outputs)
+const selectTargetFormat = (item: VideoItem, fmt: VideoFormatDef) => {
+  if (fmt.category === 'audio' && item.hasNoAudio) return
+  item.targetFormat = fmt.value
+  if (item.quality === 'remux' && (item.isAnimatedImage || ['gif', 'webp'].includes(fmt.value))) {
+    item.quality = 'balanced'
   }
 }
 
@@ -255,114 +314,199 @@ const setTrimPoint = (point: 'start' | 'end') => {
   }
 }
 
+const VIDEO_SCALE_WIDTHS: Record<Exclude<VideoItem['resolution'], 'original'>, number> = {
+  '1080p': 1920,
+  '720p': 1280,
+  '480p': 854,
+  '360p': 640
+}
+
+const GIF_SCALE_WIDTHS: Record<VideoItem['resolution'], number> = {
+  'original': 480,
+  '1080p': 1080,
+  '720p': 720,
+  '480p': 480,
+  '360p': 360
+}
+
 // Main Video Conversion Runner
 const convertItem = async (item: VideoItem) => {
   if (item.status === 'converting') return
 
+  const tempFiles: string[] = []
+  let activeFfmpeg: FFmpeg | null = null
+
   try {
+    if (item.hasNoAudio && ['mp3', 'wav', 'aac'].includes(item.targetFormat)) {
+      throw new Error('Animated WebP and GIF files do not contain an audio track.')
+    }
+
     item.status = 'converting'
     item.progress = 5
     item.errorMessage = undefined
 
-    const ffmpeg = await ensureEngine()
-
     const inExt = item.originalExt || 'mp4'
     const outExt = item.targetFormat
-    const inName = `input_${item.id}.${inExt}`
     const outName = `output_${item.id}.${outExt}`
+    const isWebpInput = inExt === 'webp' || item.file.type === 'image/webp'
 
-    // 1. Write file to virtual FS
-    engineStatusText.value = `Writing ${item.name} to memory FS...`
-    await ffmpeg.writeFile(inName, await fetchFile(item.file))
-
-    // 2. Build FFmpeg command arguments
     const args: string[] = []
 
-    // Fast seek trimming if enabled
-    if (item.trimEnabled && item.trimEnd > item.trimStart) {
-      args.push('-ss', String(item.trimStart))
-      args.push('-to', String(item.trimEnd))
+    if (isWebpInput) {
+      // 1a. Decode animated/static WebP into PNG frames in-browser (FFmpeg 5/6 lacks native WebP anim decode)
+      const sequence = await decodeWebpToPngFrames(item.file, {
+        trimEnabled: item.trimEnabled,
+        trimStart: item.trimStart,
+        trimEnd: item.trimEnd,
+        singleFrameDurationSec: ['gif', 'webp'].includes(outExt) ? 0.1 : 3,
+        onProgress: (pct, statusText) => {
+          item.progress = pct
+          engineStatusText.value = statusText
+        }
+      })
+
+      activeFfmpeg = await ensureEngine()
+      engineStatusText.value = `Writing ${sequence.frames.length} decoded frames to memory FS...`
+
+      const frameNames: string[] = []
+      const durations: number[] = []
+
+      for (let idx = 0; idx < sequence.frames.length; idx++) {
+        const frame = sequence.frames[idx]
+        if (!frame) continue
+        const frameName = `webp_${item.id}_${String(idx).padStart(6, '0')}.png`
+        await activeFfmpeg.writeFile(frameName, frame.data)
+        tempFiles.push(frameName)
+        frameNames.push(frameName)
+        durations.push(frame.durationSec)
+      }
+
+      const concatName = `concat_${item.id}.txt`
+      const manifest = buildConcatManifest(frameNames, durations)
+      await activeFfmpeg.writeFile(concatName, new TextEncoder().encode(manifest))
+      tempFiles.push(concatName)
+
+      args.push('-f', 'concat', '-safe', '0', '-i', concatName)
+    } else {
+      // 1b. Standard Video or GIF input
+      activeFfmpeg = await ensureEngine()
+      const inName = `input_${item.id}.${inExt}`
+      engineStatusText.value = `Writing ${item.name} to memory FS...`
+      await activeFfmpeg.writeFile(inName, await fetchFile(item.file))
+      tempFiles.push(inName)
+
+      if (item.trimEnabled && item.trimEnd > item.trimStart) {
+        args.push('-ss', String(item.trimStart))
+        args.push('-to', String(item.trimEnd))
+      }
+
+      args.push('-i', inName)
     }
 
-    args.push('-i', inName)
-
-    // Format specific encoding pipelines
-    if (item.targetFormat === 'gif') {
-      // 2-Pass Palette Generation for Crisp, High-Quality GIF
-      let scalePart = 'scale=480:-1:flags=lanczos'
-      if (item.resolution === '720p') scalePart = 'scale=720:-1:flags=lanczos'
-      else if (item.resolution === '360p') scalePart = 'scale=360:-1:flags=lanczos'
-      else if (item.resolution === '1080p') scalePart = 'scale=1080:-1:flags=lanczos'
+    // 2. Build FFmpeg encoding arguments
+    if (outExt === 'webp') {
+      const webpPresets: Record<VideoItem['quality'], { fps: number; qv: string; comp: string }> = {
+        high: { fps: 20, qv: '85', comp: '4' },
+        small: { fps: 12, qv: '60', comp: '5' },
+        balanced: { fps: 15, qv: '75', comp: '4' },
+        remux: { fps: 15, qv: '75', comp: '4' }
+      }
+      const preset = webpPresets[item.quality]
+      const vfParts = [`fps=${preset.fps}`]
+      if (item.resolution !== 'original') {
+        const maxW = VIDEO_SCALE_WIDTHS[item.resolution]
+        vfParts.push(`scale='min(${maxW},iw)':-1:flags=lanczos`)
+      }
 
       args.push(
-        '-vf', `fps=12,${scalePart},split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer`,
+        '-vf', vfParts.join(','),
+        '-c:v', 'libwebp_anim',
+        '-lossless', '0',
+        '-compression_level', preset.comp,
+        '-q:v', preset.qv,
+        '-loop', '0',
+        '-an'
+      )
+    } else if (outExt === 'gif') {
+      // 2-Pass Palette Generation for Crisp, High-Quality GIF without upscaling small stickers
+      const maxGifW = GIF_SCALE_WIDTHS[item.resolution]
+      const scalePart = `scale='min(${maxGifW},iw)':-1:flags=lanczos`
+
+      args.push(
+        '-vf', `fps=12,${scalePart},split[s0][s1];[s0]palettegen=max_colors=128:reserve_transparent=1[p];[s1][p]paletteuse=dither=bayer`,
         '-loop', '0'
       )
-    } else if (['mp3', 'wav', 'aac'].includes(item.targetFormat)) {
+    } else if (['mp3', 'wav', 'aac'].includes(outExt)) {
       // Audio Extraction
       args.push('-vn')
-      if (item.targetFormat === 'mp3') {
+      if (outExt === 'mp3') {
         args.push('-c:a', 'libmp3lame', '-q:a', '2')
-      } else if (item.targetFormat === 'wav') {
+      } else if (outExt === 'wav') {
         args.push('-c:a', 'pcm_s16le')
-      } else if (item.targetFormat === 'aac') {
+      } else if (outExt === 'aac') {
         args.push('-c:a', 'aac', '-b:a', '192k')
       }
     } else {
       // Standard Video Output (MP4, WebM, MOV, MKV, AVI)
-      // Resolution scale filter
-      if (item.resolution === '1080p') {
-        args.push('-vf', "scale='min(1920,iw)':-2")
-      } else if (item.resolution === '720p') {
-        args.push('-vf', "scale='min(1280,iw)':-2")
-      } else if (item.resolution === '480p') {
-        args.push('-vf', "scale='min(854,iw)':-2")
-      } else if (item.resolution === '360p') {
-        args.push('-vf', "scale='min(640,iw)':-2")
+      const effectiveQuality =
+        item.quality === 'remux' &&
+        (isWebpInput || item.isAnimatedImage || item.resolution !== 'original')
+          ? 'balanced'
+          : item.quality
+
+      if (effectiveQuality !== 'remux') {
+        const scaleFilter =
+          item.resolution === 'original'
+            ? 'scale=trunc(iw/2)*2:trunc(ih/2)*2'
+            : `scale='trunc(min(${VIDEO_SCALE_WIDTHS[item.resolution]},iw)/2)*2':-2`
+        args.push('-vf', scaleFilter)
       }
 
-      // Audio handling
-      if (item.audioMode === 'mute') {
+      const includeAudio = !item.hasNoAudio && item.audioMode !== 'mute'
+      if (!includeAudio) {
         args.push('-an')
       }
 
-      // Quality & Codecs
-      if (item.quality === 'remux') {
+      if (effectiveQuality === 'remux') {
         args.push('-c', 'copy')
-      } else if (['mp4', 'mov', 'mkv'].includes(item.targetFormat)) {
-        const crf = item.quality === 'high' ? '19' : item.quality === 'small' ? '28' : '23'
-        args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', crf)
-        if (item.audioMode !== 'mute') {
+      } else if (['mp4', 'mov', 'mkv'].includes(outExt)) {
+        const crf = effectiveQuality === 'high' ? '19' : effectiveQuality === 'small' ? '28' : '23'
+        args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', crf, '-pix_fmt', 'yuv420p')
+        if (outExt === 'mp4') {
+          args.push('-movflags', '+faststart')
+        }
+        if (includeAudio) {
           args.push('-c:a', 'aac', '-b:a', '128k')
         }
-      } else if (item.targetFormat === 'webm') {
-        const crf = item.quality === 'high' ? '25' : item.quality === 'small' ? '36' : '30'
-        args.push('-c:v', 'libvpx', '-crf', crf, '-b:v', '1M')
-        if (item.audioMode !== 'mute') {
+      } else if (outExt === 'webm') {
+        const crf = effectiveQuality === 'high' ? '25' : effectiveQuality === 'small' ? '36' : '30'
+        args.push('-c:v', 'libvpx', '-crf', crf, '-b:v', '1M', '-pix_fmt', 'yuv420p')
+        if (includeAudio) {
           args.push('-c:a', 'libvorbis')
         }
-      } else if (item.targetFormat === 'avi') {
-        args.push('-c:v', 'mpeg4', '-vtag', 'xvid')
-        if (item.audioMode !== 'mute') {
+      } else if (outExt === 'avi') {
+        args.push('-c:v', 'mpeg4', '-vtag', 'xvid', '-pix_fmt', 'yuv420p')
+        if (includeAudio) {
           args.push('-c:a', 'mp3')
         }
       }
     }
 
+    tempFiles.push(outName)
     args.push(outName)
 
-    engineStatusText.value = `Encoding ${item.name} to ${item.targetFormat.toUpperCase()}...`
+    engineStatusText.value = `Encoding ${item.name} to ${outExt.toUpperCase()}...`
 
     // 3. Execute transcode command
-    const exitCode = await ffmpeg.exec(args)
+    const exitCode = await activeFfmpeg.exec(args)
 
     if (exitCode !== 0) {
       throw new Error(`FFmpeg exited with error code ${exitCode}`)
     }
 
     // 4. Read output file from virtual FS
-    const outData = await ffmpeg.readFile(outName)
-    const fmtDef = VIDEO_FORMATS.find(f => f.value === item.targetFormat)
+    const outData = await activeFfmpeg.readFile(outName)
+    const fmtDef = VIDEO_FORMATS.find(f => f.value === outExt)
     const mime = fmtDef?.mime || 'video/mp4'
 
     // Clean previous URL if existing
@@ -379,12 +523,8 @@ const convertItem = async (item: VideoItem) => {
     item.status = 'done'
     item.progress = 100
 
-    // 5. Cleanup virtual FS files
-    await ffmpeg.deleteFile(inName).catch(() => {})
-    await ffmpeg.deleteFile(outName).catch(() => {})
-
     engineStatusText.value = 'WebAssembly Engine Ready'
-    showToast(`Converted: ${item.name} ➔ ${item.targetFormat.toUpperCase()}`, 'success')
+    showToast(`Converted: ${item.name} ➔ ${outExt.toUpperCase()}`, 'success')
   } catch (err: unknown) {
     item.status = 'error'
     const errorMsg = err instanceof Error ? err.message : String(err)
@@ -392,6 +532,12 @@ const convertItem = async (item: VideoItem) => {
     engineStatusText.value = 'Engine Ready (Last job encountered error)'
     showToast(`Conversion failed for ${item.name}`, 'error')
     console.error('Transcode error:', err)
+  } finally {
+    if (activeFfmpeg) {
+      for (const tempFile of tempFiles) {
+        await activeFfmpeg.deleteFile(tempFile).catch(() => {})
+      }
+    }
   }
 }
 
@@ -527,7 +673,7 @@ onUnmounted(() => {
       ref="fileInputRef" 
       type="file" 
       multiple
-      accept="video/*,.mkv,.avi,.flv,.wmv,.m4v,.ts,.mov" 
+      accept="video/*,image/webp,image/gif,.mkv,.avi,.flv,.wmv,.m4v,.ts,.mov,.webp,.gif" 
       class="hidden-input" 
       @change="onFileSelect"
     />
@@ -536,8 +682,8 @@ onUnmounted(() => {
     <div v-if="isDragging" class="drag-overlay" @click.stop>
       <div class="drag-overlay-card">
         <span class="drag-overlay-icon">🎬</span>
-        <h3>Drop Video Files Here</h3>
-        <p>Supports MP4, WebM, MOV, MKV, AVI, GIF, MP3 & WAV</p>
+        <h3>Drop Video or Animation Files Here</h3>
+        <p>Supports MP4, WebM, MOV, MKV, AVI, WebP, GIF, MP3 & WAV</p>
       </div>
     </div>
 
@@ -546,7 +692,7 @@ onUnmounted(() => {
       <div class="header-left">
         <h2 class="videoforge-title">🎬 Video Studio</h2>
         <span class="videoforge-desc">
-          Universal Video Transcoder, Audio Extractor & High-Fidelity GIF Studio
+          Universal Video Transcoder, Audio Extractor, WebP & GIF Animation Studio
         </span>
       </div>
 
@@ -571,9 +717,9 @@ onUnmounted(() => {
       @click="fileInputRef?.click()"
     >
       <div class="dropzone-icon">🎬</div>
-      <h3 class="dropzone-title">Drop your video clips here, or click to browse</h3>
+      <h3 class="dropzone-title">Drop your video clips or WebP/GIF animations here, or click to browse</h3>
       <p class="dropzone-subtitle">
-        Supports MP4, MOV, WebM, MKV, AVI, FLV, WMV, M4V & TS
+        Supports MP4, MOV, WebM, MKV, AVI, FLV, WMV, M4V, TS, WebP & GIF
       </p>
 
       <div class="format-pills-row">
@@ -582,6 +728,7 @@ onUnmounted(() => {
         <span class="f-pill">MOV</span>
         <span class="f-pill">MKV</span>
         <span class="f-pill">AVI</span>
+        <span class="f-pill">WebP Animation</span>
         <span class="f-pill">GIF Animation</span>
         <span class="f-pill">MP3 Audio</span>
         <span class="f-pill">WAV</span>
@@ -605,7 +752,15 @@ onUnmounted(() => {
         <!-- Video Player Card -->
         <div class="panel-card player-card">
           <div class="video-container">
+            <img
+              v-if="selectedItem.isAnimatedImage"
+              :src="selectedItem.previewUrl"
+              :alt="selectedItem.name"
+              class="preview-image"
+              @load="onImagePreviewLoad(selectedItem, $event)"
+            />
             <video 
+              v-else
               ref="videoPlayerRef"
               :src="selectedItem.previewUrl" 
               controls 
@@ -632,6 +787,10 @@ onUnmounted(() => {
               <span class="s-label">DIMENSIONS</span>
               <span class="s-val">{{ selectedItem.width }} × {{ selectedItem.height }}</span>
             </div>
+            <div v-if="selectedItem.frameCount !== undefined" class="stat-item">
+              <span class="s-label">FRAMES</span>
+              <span class="s-val">{{ selectedItem.frameCount }} {{ selectedItem.frameCount === 1 ? 'frame (static)' : 'frames' }}</span>
+            </div>
           </div>
         </div>
 
@@ -657,12 +816,13 @@ onUnmounted(() => {
             <div class="trim-col">
               <div class="trim-label-row">
                 <span class="trim-label">START TIME (s)</span>
-                <button class="btn-time-set" @click="setTrimPoint('start')">⏱️ Set Current Player Time</button>
+                <button v-if="!selectedItem.isAnimatedImage" class="btn-time-set" @click="setTrimPoint('start')">⏱️ Set Current Player Time</button>
               </div>
               <input 
                 v-model.number="selectedItem.trimStart" 
                 type="number" 
                 min="0" 
+                step="0.1"
                 :max="selectedItem.trimEnd" 
                 class="time-input" 
               />
@@ -671,11 +831,12 @@ onUnmounted(() => {
             <div class="trim-col">
               <div class="trim-label-row">
                 <span class="trim-label">END TIME (s)</span>
-                <button class="btn-time-set" @click="setTrimPoint('end')">⏱️ Set Current Player Time</button>
+                <button v-if="!selectedItem.isAnimatedImage" class="btn-time-set" @click="setTrimPoint('end')">⏱️ Set Current Player Time</button>
               </div>
               <input 
                 v-model.number="selectedItem.trimEnd" 
                 type="number" 
+                step="0.1"
                 :min="selectedItem.trimStart" 
                 :max="selectedItem.duration || 9999" 
                 class="time-input" 
@@ -699,7 +860,9 @@ onUnmounted(() => {
                 :key="fmt.value"
                 class="format-btn"
                 :class="{ active: selectedItem.targetFormat === fmt.value }"
-                @click="selectedItem.targetFormat = fmt.value"
+                :disabled="fmt.category === 'audio' && selectedItem.hasNoAudio"
+                :title="fmt.category === 'audio' && selectedItem.hasNoAudio ? 'Source file has no audio track' : fmt.desc"
+                @click="selectTargetFormat(selectedItem, fmt)"
               >
                 <span class="fmt-icon">{{ fmt.icon }}</span>
                 <div class="fmt-text">
@@ -719,7 +882,12 @@ onUnmounted(() => {
                 <option value="balanced">Balanced (Optimal Quality / File Size)</option>
                 <option value="high">High Fidelity (Visually Lossless, larger file)</option>
                 <option value="small">Small File / Discord (Compressed for sharing)</option>
-                <option value="remux">Lightning Remux (Stream copy, instant finish)</option>
+                <option
+                  value="remux"
+                  :disabled="selectedItem.isAnimatedImage || ['gif', 'webp'].includes(selectedItem.targetFormat)"
+                >
+                  Lightning Remux (Stream copy, instant finish)
+                </option>
               </select>
             </div>
 
@@ -736,7 +904,7 @@ onUnmounted(() => {
             </div>
 
             <!-- Audio Mode -->
-            <div v-if="!['mp3', 'wav', 'aac'].includes(selectedItem.targetFormat)" class="setting-col">
+            <div v-if="!selectedItem.hasNoAudio && !['mp3', 'wav', 'aac', 'gif', 'webp'].includes(selectedItem.targetFormat)" class="setting-col">
               <label class="setting-label">AUDIO TRACK HANDLING:</label>
               <select v-model="selectedItem.audioMode" class="cyber-select">
                 <option value="keep">Keep Audio Track (Default)</option>
@@ -747,6 +915,11 @@ onUnmounted(() => {
 
           <!-- Action & Progress Bar -->
           <div class="action-footer">
+            <div v-if="selectedItem.status === 'error' && selectedItem.errorMessage" class="error-banner">
+              <span>❌</span>
+              <span>{{ selectedItem.errorMessage }}</span>
+            </div>
+
             <div v-if="selectedItem.status === 'converting'" class="progress-container">
               <div class="progress-bar-track">
                 <div class="progress-bar-fill" :style="{ width: `${selectedItem.progress}%` }"></div>
@@ -1131,6 +1304,13 @@ onUnmounted(() => {
   outline: none;
 }
 
+.preview-image {
+  max-width: 100%;
+  max-height: 420px;
+  object-fit: contain;
+  display: block;
+}
+
 .stats-bar {
   display: flex;
   gap: 16px;
@@ -1314,6 +1494,16 @@ onUnmounted(() => {
   box-shadow: 0 0 12px rgba(255, 30, 66, 0.15);
 }
 
+.format-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.format-btn:disabled:hover {
+  border-color: #1c2638;
+  background: #141b2b;
+}
+
 .fmt-icon {
   font-size: 1.4rem;
 }
@@ -1370,6 +1560,19 @@ onUnmounted(() => {
   gap: 12px;
   padding-top: 12px;
   border-top: 1px solid #1c2638;
+}
+
+.error-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+  font-size: 0.78rem;
+  line-height: 1.4;
 }
 
 .progress-container {

@@ -8,6 +8,24 @@ import {
   decodeWebpToPngFrames,
   buildConcatManifest
 } from './video/webpUtils'
+import {
+  inspectGifMetadata,
+  resolveTargetBytes,
+  resolveBaseGifSettings,
+  resolveBaseWebpSettings,
+  buildFfmpegArgs,
+  getGifOptimizationLadder,
+  getWebpOptimizationLadder,
+  pickInitialLadderIndex,
+  computeVideoTargetBitrate,
+  type QualityPreset,
+  type ResolutionPreset,
+  type GifDitherMode,
+  type CropMode,
+  type TargetSizePreset,
+  type EncodingOptions,
+  type EncodingAttemptConfig
+} from './video/encodingConfig'
 
 const { showToast } = useToast()
 
@@ -32,17 +50,27 @@ export interface VideoItem {
   width: number
   height: number
   targetFormat: string
-  quality: 'balanced' | 'high' | 'small' | 'remux'
-  resolution: 'original' | '1080p' | '720p' | '480p' | '360p'
+  quality: QualityPreset
+  resolution: ResolutionPreset
   audioMode: 'keep' | 'mute' | 'extract'
   trimEnabled: boolean
   trimStart: number
   trimEnd: number
+  fps: number
+  gifColors: number
+  gifDither: GifDitherMode
+  speed: number
+  cropMode: CropMode
+  targetSizePreset: TargetSizePreset
+  customTargetKB: number
   isAnimatedImage: boolean
   hasNoAudio: boolean
   frameCount?: number
   status: 'idle' | 'converting' | 'done' | 'error'
   progress: number
+  statusDetail?: string
+  resultNote?: string
+  targetSizeExceeded?: boolean
   convertedBlob?: Blob
   convertedUrl?: string
   convertedSize?: number
@@ -97,18 +125,21 @@ const formatFileSize = (bytes?: number): string => {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
-// Format Time (seconds to mm:ss or hh:mm:ss)
+// Format Time (seconds to mm:ss or hh:mm:ss, preserving tenths when fractional)
 const formatTime = (seconds: number): string => {
   if (!seconds || isNaN(seconds) || seconds <= 0) return '00:00'
   if (seconds < 1) return `${seconds.toFixed(1)}s`
-  const s = Math.floor(seconds)
-  const hrs = Math.floor(s / 3600)
-  const mins = Math.floor((s % 3600) / 60)
-  const secs = s % 60
+  const hasFrac = Math.abs(seconds - Math.round(seconds)) >= 0.05
+  const whole = Math.floor(seconds)
+  const tenths = Math.floor((seconds - whole) * 10)
+  const hrs = Math.floor(whole / 3600)
+  const mins = Math.floor((whole % 3600) / 60)
+  const secs = whole % 60
+  const fracStr = hasFrac ? `.${tenths}` : ''
   if (hrs > 0) {
-    return `${hrs}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
+    return `${hrs}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}${fracStr}`
   }
-  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
+  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}${fracStr}`
 }
 
 // Initialize FFmpeg WebAssembly Engine (Single-threaded for 100% GitHub Pages compatibility)
@@ -203,7 +234,8 @@ const addFiles = (files: FileList | File[]) => {
     const ext = (extMatch && extMatch[1]) ? extMatch[1].toLowerCase() : 'mp4'
     const previewUrl = URL.createObjectURL(file)
     const isWebp = ext === 'webp' || file.type === 'image/webp'
-    const isAnimatedImage = isWebp || ext === 'gif' || file.type === 'image/gif'
+    const isGif = ext === 'gif' || file.type === 'image/gif'
+    const isAnimatedImage = isWebp || isGif
 
     // Suggest logical default target format
     let defaultTarget = 'mp4'
@@ -227,6 +259,13 @@ const addFiles = (files: FileList | File[]) => {
       trimEnabled: false,
       trimStart: 0,
       trimEnd: 0,
+      fps: 0,
+      gifColors: 0,
+      gifDither: 'bayer_low',
+      speed: 1,
+      cropMode: 'none',
+      targetSizePreset: 'none',
+      customTargetKB: 512,
       isAnimatedImage,
       hasNoAudio: isAnimatedImage,
       status: 'idle',
@@ -257,6 +296,23 @@ const addFiles = (files: FileList | File[]) => {
           }
         }
       }).catch(() => {})
+    } else if (isGif) {
+      void file.arrayBuffer().then((buf) => {
+        const meta = inspectGifMetadata(buf)
+        const target = queue.value.find(i => i.id === newItem.id)
+        if (!target || !meta.isValidGif) return
+
+        if (meta.width > 0 && !target.width) target.width = meta.width
+        if (meta.height > 0 && !target.height) target.height = meta.height
+        target.frameCount = meta.frameCount
+
+        if (meta.durationSeconds > 0) {
+          target.duration = meta.durationSeconds
+          if (!target.trimEnd || target.trimEnd === 0) {
+            target.trimEnd = target.duration
+          }
+        }
+      }).catch(() => {})
     }
   })
 
@@ -280,8 +336,62 @@ const onImagePreviewLoad = (item: VideoItem, e: Event) => {
 const selectTargetFormat = (item: VideoItem, fmt: VideoFormatDef) => {
   if (fmt.category === 'audio' && item.hasNoAudio) return
   item.targetFormat = fmt.value
-  if (item.quality === 'remux' && (item.isAnimatedImage || ['gif', 'webp'].includes(fmt.value))) {
+  if (item.quality === 'remux' && !canUseRemux(item)) {
     item.quality = 'balanced'
+  }
+}
+
+// Check if stream-copy remux is compatible with current settings
+const canUseRemux = (item: VideoItem): boolean =>
+  !item.isAnimatedImage &&
+  !['gif', 'webp', 'mp3', 'wav', 'aac'].includes(item.targetFormat) &&
+  item.resolution === 'original' &&
+  item.cropMode === 'none' &&
+  item.speed === 1 &&
+  item.fps === 0 &&
+  item.targetSizePreset === 'none'
+
+// One-click optimization presets (Discord GIF / Emoji / Compact WebP / Discord Video)
+const applyQuickPreset = (
+  item: VideoItem,
+  presetId: 'discord-gif-512' | 'discord-emoji-256' | 'compact-webp-512' | 'discord-video-10mb'
+) => {
+  if (presetId === 'discord-gif-512') {
+    item.targetFormat = 'gif'
+    item.quality = 'small'
+    item.resolution = '320px'
+    item.targetSizePreset = '512kb'
+    item.fps = 0
+    item.gifColors = 0
+    item.gifDither = 'bayer_low'
+    item.cropMode = 'none'
+    showToast('Applied preset: Discord GIF ≤ 512 KB (auto-fit enabled)', 'info')
+  } else if (presetId === 'discord-emoji-256') {
+    item.targetFormat = 'gif'
+    item.quality = 'small'
+    item.resolution = '128px'
+    item.targetSizePreset = '256kb'
+    item.cropMode = 'square'
+    item.fps = 0
+    item.gifColors = 0
+    item.gifDither = 'none'
+    showToast('Applied preset: Discord Emoji 1:1 ≤ 256 KB', 'info')
+  } else if (presetId === 'compact-webp-512') {
+    item.targetFormat = 'webp'
+    item.quality = 'small'
+    item.resolution = '320px'
+    item.targetSizePreset = '512kb'
+    item.fps = 0
+    item.cropMode = 'none'
+    showToast('Applied preset: Compact WebP Animation ≤ 512 KB', 'info')
+  } else if (presetId === 'discord-video-10mb') {
+    item.targetFormat = 'mp4'
+    item.quality = 'small'
+    item.resolution = '720p'
+    item.targetSizePreset = '10mb'
+    item.fps = 0
+    item.cropMode = 'none'
+    showToast('Applied preset: Discord Video MP4 ≤ 10 MB', 'info')
   }
 }
 
@@ -289,7 +399,7 @@ const selectTargetFormat = (item: VideoItem, fmt: VideoFormatDef) => {
 const onVideoMetadata = (item: VideoItem, e: Event) => {
   const vid = e.target as HTMLVideoElement
   if (vid) {
-    item.duration = Math.round(vid.duration || 0)
+    item.duration = Number((vid.duration || 0).toFixed(2))
     item.width = vid.videoWidth || 0
     item.height = vid.videoHeight || 0
     if (!item.trimEnd || item.trimEnd === 0) {
@@ -298,38 +408,45 @@ const onVideoMetadata = (item: VideoItem, e: Event) => {
   }
 }
 
-// Set Trim Point from Current Video Time
-const setTrimPoint = (point: 'start' | 'end') => {
-  if (!selectedItem.value || !videoPlayerRef.value) return
-  const current = Math.floor(videoPlayerRef.value.currentTime)
-  if (point === 'start') {
-    selectedItem.value.trimStart = current
-    if (selectedItem.value.trimEnd <= current) {
-      selectedItem.value.trimEnd = Math.min(selectedItem.value.duration, current + 5)
-    }
-    showToast(`Trim start set to ${formatTime(current)}`, 'info')
-  } else {
-    selectedItem.value.trimEnd = Math.max(selectedItem.value.trimStart + 1, current)
-    showToast(`Trim end set to ${formatTime(current)}`, 'info')
+// Ensure sensible default trim range when enabling trim toggle
+const onTrimToggle = (item: VideoItem) => {
+  if (item.trimEnabled && (!item.trimEnd || item.trimEnd <= item.trimStart)) {
+    item.trimEnd = item.duration > 0 ? item.duration : 3
   }
 }
 
-const VIDEO_SCALE_WIDTHS: Record<Exclude<VideoItem['resolution'], 'original'>, number> = {
-  '1080p': 1920,
-  '720p': 1280,
-  '480p': 854,
-  '360p': 640
+// Quick Trim Duration Helpers
+const applyQuickTrim = (item: VideoItem, maxSeconds: number | null) => {
+  if (maxSeconds === null) {
+    item.trimStart = 0
+    item.trimEnd = item.duration || 0
+    item.trimEnabled = false
+    return
+  }
+  item.trimEnabled = true
+  item.trimStart = 0
+  item.trimEnd =
+    item.duration > 0 ? Number(Math.min(item.duration, maxSeconds).toFixed(2)) : maxSeconds
 }
 
-const GIF_SCALE_WIDTHS: Record<VideoItem['resolution'], number> = {
-  'original': 480,
-  '1080p': 1080,
-  '720p': 720,
-  '480p': 480,
-  '360p': 360
+// Set Trim Point from Current Video Time (0.1s precision)
+const setTrimPoint = (point: 'start' | 'end') => {
+  if (!selectedItem.value || !videoPlayerRef.value) return
+  const current = Number(videoPlayerRef.value.currentTime.toFixed(1))
+  if (point === 'start') {
+    selectedItem.value.trimStart = current
+    if (selectedItem.value.trimEnd <= current) {
+      const fallbackEnd = selectedItem.value.duration > 0 ? selectedItem.value.duration : current + 3
+      selectedItem.value.trimEnd = Number(Math.min(fallbackEnd, current + 3).toFixed(1))
+    }
+    showToast(`Trim start set to ${formatTime(current)}`, 'info')
+  } else {
+    selectedItem.value.trimEnd = Number(Math.max(selectedItem.value.trimStart + 0.2, current).toFixed(1))
+    showToast(`Trim end set to ${formatTime(selectedItem.value.trimEnd)}`, 'info')
+  }
 }
 
-// Main Video Conversion Runner
+// Main Video Conversion Runner (with accurate trimming & target-size auto-fit)
 const convertItem = async (item: VideoItem) => {
   if (item.status === 'converting') return
 
@@ -344,16 +461,20 @@ const convertItem = async (item: VideoItem) => {
     item.status = 'converting'
     item.progress = 5
     item.errorMessage = undefined
+    item.resultNote = undefined
+    item.targetSizeExceeded = false
+    item.statusDetail = 'Preparing media input...'
 
     const inExt = item.originalExt || 'mp4'
     const outExt = item.targetFormat
     const outName = `output_${item.id}.${outExt}`
     const isWebpInput = inExt === 'webp' || item.file.type === 'image/webp'
+    const isGifInput = inExt === 'gif' || item.file.type === 'image/gif'
 
-    const args: string[] = []
+    let inputPath = ''
 
     if (isWebpInput) {
-      // 1a. Decode animated/static WebP into PNG frames in-browser (FFmpeg 5/6 lacks native WebP anim decode)
+      // 1a. Decode animated/static WebP into PNG frames in-browser (FFmpeg lacks native WebP anim decode)
       const sequence = await decodeWebpToPngFrames(item.file, {
         trimEnabled: item.trimEnabled,
         trimStart: item.trimStart,
@@ -361,12 +482,14 @@ const convertItem = async (item: VideoItem) => {
         singleFrameDurationSec: ['gif', 'webp'].includes(outExt) ? 0.1 : 3,
         onProgress: (pct, statusText) => {
           item.progress = pct
+          item.statusDetail = statusText
           engineStatusText.value = statusText
         }
       })
 
       activeFfmpeg = await ensureEngine()
-      engineStatusText.value = `Writing ${sequence.frames.length} decoded frames to memory FS...`
+      item.statusDetail = `Writing ${sequence.frames.length} decoded frames to memory FS...`
+      engineStatusText.value = item.statusDetail
 
       const frameNames: string[] = []
       const durations: number[] = []
@@ -385,148 +508,191 @@ const convertItem = async (item: VideoItem) => {
       const manifest = buildConcatManifest(frameNames, durations)
       await activeFfmpeg.writeFile(concatName, new TextEncoder().encode(manifest))
       tempFiles.push(concatName)
-
-      args.push('-f', 'concat', '-safe', '0', '-i', concatName)
+      inputPath = concatName
     } else {
       // 1b. Standard Video or GIF input
       activeFfmpeg = await ensureEngine()
       const inName = `input_${item.id}.${inExt}`
-      engineStatusText.value = `Writing ${item.name} to memory FS...`
+      item.statusDetail = `Writing ${item.name} to memory FS...`
+      engineStatusText.value = item.statusDetail
       await activeFfmpeg.writeFile(inName, await fetchFile(item.file))
       tempFiles.push(inName)
-
-      if (item.trimEnabled && item.trimEnd > item.trimStart) {
-        args.push('-ss', String(item.trimStart))
-        args.push('-to', String(item.trimEnd))
-      }
-
-      args.push('-i', inName)
-    }
-
-    // 2. Build FFmpeg encoding arguments
-    if (outExt === 'webp') {
-      const webpPresets: Record<VideoItem['quality'], { fps: number; qv: string; comp: string }> = {
-        high: { fps: 20, qv: '85', comp: '4' },
-        small: { fps: 12, qv: '60', comp: '5' },
-        balanced: { fps: 15, qv: '75', comp: '4' },
-        remux: { fps: 15, qv: '75', comp: '4' }
-      }
-      const preset = webpPresets[item.quality]
-      const vfParts = [`fps=${preset.fps}`]
-      if (item.resolution !== 'original') {
-        const maxW = VIDEO_SCALE_WIDTHS[item.resolution]
-        vfParts.push(`scale='min(${maxW},iw)':-1:flags=lanczos`)
-      }
-
-      args.push(
-        '-vf', vfParts.join(','),
-        '-c:v', 'libwebp_anim',
-        '-lossless', '0',
-        '-compression_level', preset.comp,
-        '-q:v', preset.qv,
-        '-loop', '0',
-        '-an'
-      )
-    } else if (outExt === 'gif') {
-      // 2-Pass Palette Generation for Crisp, High-Quality GIF without upscaling small stickers
-      const maxGifW = GIF_SCALE_WIDTHS[item.resolution]
-      const scalePart = `scale='min(${maxGifW},iw)':-1:flags=lanczos`
-
-      args.push(
-        '-vf', `fps=12,${scalePart},split[s0][s1];[s0]palettegen=max_colors=128:reserve_transparent=1[p];[s1][p]paletteuse=dither=bayer`,
-        '-loop', '0'
-      )
-    } else if (['mp3', 'wav', 'aac'].includes(outExt)) {
-      // Audio Extraction
-      args.push('-vn')
-      if (outExt === 'mp3') {
-        args.push('-c:a', 'libmp3lame', '-q:a', '2')
-      } else if (outExt === 'wav') {
-        args.push('-c:a', 'pcm_s16le')
-      } else if (outExt === 'aac') {
-        args.push('-c:a', 'aac', '-b:a', '192k')
-      }
-    } else {
-      // Standard Video Output (MP4, WebM, MOV, MKV, AVI)
-      const effectiveQuality =
-        item.quality === 'remux' &&
-        (isWebpInput || item.isAnimatedImage || item.resolution !== 'original')
-          ? 'balanced'
-          : item.quality
-
-      if (effectiveQuality !== 'remux') {
-        const scaleFilter =
-          item.resolution === 'original'
-            ? 'scale=trunc(iw/2)*2:trunc(ih/2)*2'
-            : `scale='trunc(min(${VIDEO_SCALE_WIDTHS[item.resolution]},iw)/2)*2':-2`
-        args.push('-vf', scaleFilter)
-      }
-
-      const includeAudio = !item.hasNoAudio && item.audioMode !== 'mute'
-      if (!includeAudio) {
-        args.push('-an')
-      }
-
-      if (effectiveQuality === 'remux') {
-        args.push('-c', 'copy')
-      } else if (['mp4', 'mov', 'mkv'].includes(outExt)) {
-        const crf = effectiveQuality === 'high' ? '19' : effectiveQuality === 'small' ? '28' : '23'
-        args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', crf, '-pix_fmt', 'yuv420p')
-        if (outExt === 'mp4') {
-          args.push('-movflags', '+faststart')
-        }
-        if (includeAudio) {
-          args.push('-c:a', 'aac', '-b:a', '128k')
-        }
-      } else if (outExt === 'webm') {
-        const crf = effectiveQuality === 'high' ? '25' : effectiveQuality === 'small' ? '36' : '30'
-        args.push('-c:v', 'libvpx', '-crf', crf, '-b:v', '1M', '-pix_fmt', 'yuv420p')
-        if (includeAudio) {
-          args.push('-c:a', 'libvorbis')
-        }
-      } else if (outExt === 'avi') {
-        args.push('-c:v', 'mpeg4', '-vtag', 'xvid', '-pix_fmt', 'yuv420p')
-        if (includeAudio) {
-          args.push('-c:a', 'mp3')
-        }
-      }
+      inputPath = inName
     }
 
     tempFiles.push(outName)
-    args.push(outName)
 
-    engineStatusText.value = `Encoding ${item.name} to ${outExt.toUpperCase()}...`
-
-    // 3. Execute transcode command
-    const exitCode = await activeFfmpeg.exec(args)
-
-    if (exitCode !== 0) {
-      throw new Error(`FFmpeg exited with error code ${exitCode}`)
+    const encOpts: EncodingOptions = {
+      targetFormat: outExt,
+      quality: item.quality,
+      resolution: item.resolution,
+      audioMode: item.audioMode,
+      hasNoAudio: item.hasNoAudio,
+      isAnimatedImage: item.isAnimatedImage,
+      isWebpInput,
+      isGifInput,
+      isSingleFrame: item.frameCount === 1,
+      trimEnabled: item.trimEnabled,
+      trimStart: item.trimStart,
+      trimEnd: item.trimEnd,
+      sourceDuration: item.duration,
+      fps: item.fps,
+      gifColors: item.gifColors,
+      gifDither: item.gifDither,
+      speed: item.speed,
+      cropMode: item.cropMode,
+      targetSizePreset: item.targetSizePreset,
+      customTargetKB: item.customTargetKB
     }
 
-    // 4. Read output file from virtual FS
-    const outData = await activeFfmpeg.readFile(outName)
     const fmtDef = VIDEO_FORMATS.find(f => f.value === outExt)
     const mime = fmtDef?.mime || 'video/mp4'
+
+    const runPass = async (
+      passNum: number,
+      override?: EncodingAttemptConfig
+    ): Promise<{ blob: Blob; summary: string }> => {
+      if (!activeFfmpeg) {
+        throw new Error('FFmpeg engine is not initialized.')
+      }
+      await activeFfmpeg.deleteFile(outName).catch(() => {})
+      const { args, summary } = buildFfmpegArgs(inputPath, outName, encOpts, override)
+      const passLabel = override ? `Pass ${passNum}: ${override.label}...` : `Encoding ${outExt.toUpperCase()} (${summary})...`
+      item.statusDetail = passLabel
+      engineStatusText.value = passLabel
+      item.progress = Math.min(92, Math.max(item.progress, 20 + (passNum - 1) * 14))
+
+      const exitCode = await activeFfmpeg.exec(args)
+      if (exitCode !== 0) {
+        throw new Error(`FFmpeg exited with error code ${exitCode}`)
+      }
+
+      const outData = await activeFfmpeg.readFile(outName)
+      const blob = new Blob([outData as unknown as BlobPart], { type: mime })
+      return { blob, summary }
+    }
+
+    const targetBytes = resolveTargetBytes(item.targetSizePreset, item.customTargetKB)
+    const isAudioOnly = ['mp3', 'wav', 'aac'].includes(outExt)
+
+    let best: { blob: Blob; summary: string }
+    let passesUsed = 1
+
+    if (targetBytes === null || isAudioOnly) {
+      best = await runPass(1)
+    } else if (outExt === 'gif') {
+      best = await runPass(1)
+
+      if (best.blob.size > targetBytes) {
+        const base = resolveBaseGifSettings(encOpts)
+        const ladder = getGifOptimizationLadder(base.maxWidth, base.fps, base.colors, base.dither)
+        const startIdx = pickInitialLadderIndex(best.blob.size, targetBytes, ladder.length)
+
+        for (let i = startIdx; i < ladder.length; i++) {
+          const step = ladder[i]
+          if (!step) continue
+          passesUsed++
+          item.statusDetail = `Pass ${passesUsed}: Previous ${formatFileSize(best.blob.size)} > ${formatFileSize(targetBytes)} — trying ${step.label}...`
+          const attempt = await runPass(passesUsed, step)
+          if (attempt.blob.size < best.blob.size) {
+            best = attempt
+          }
+          if (best.blob.size <= targetBytes) {
+            break
+          }
+        }
+      }
+    } else if (outExt === 'webp') {
+      best = await runPass(1)
+
+      if (best.blob.size > targetBytes) {
+        const base = resolveBaseWebpSettings(encOpts)
+        const startW = base.maxWidth ?? (item.width || 480)
+        const ladder = getWebpOptimizationLadder(startW, base.fps, base.qv)
+        const startIdx = pickInitialLadderIndex(best.blob.size, targetBytes, ladder.length)
+
+        for (let i = startIdx; i < ladder.length; i++) {
+          const step = ladder[i]
+          if (!step) continue
+          passesUsed++
+          item.statusDetail = `Pass ${passesUsed}: Previous ${formatFileSize(best.blob.size)} > ${formatFileSize(targetBytes)} — trying ${step.label}...`
+          const attempt = await runPass(passesUsed, step)
+          if (attempt.blob.size < best.blob.size) {
+            best = attempt
+          }
+          if (best.blob.size <= targetBytes) {
+            break
+          }
+        }
+      }
+    } else {
+      // Video containers with exact target bitrate calculation + 1 correction pass if needed
+      const hasTrim = item.trimEnabled && item.trimEnd > item.trimStart + 0.05
+      const rawDur = hasTrim ? item.trimEnd - item.trimStart : item.duration || 5
+      const effectiveDur = rawDur / (item.speed > 0 ? item.speed : 1)
+      const includeAudio = !item.hasNoAudio && item.audioMode !== 'mute'
+      const calc = computeVideoTargetBitrate(targetBytes, effectiveDur, includeAudio)
+
+      best = await runPass(1, {
+        label: `Target ${formatFileSize(targetBytes)} (${calc.videoBitrateKbps} kbps)`,
+        videoBitrateKbps: calc.videoBitrateKbps,
+        audioBitrateKbps: calc.audioBitrateKbps,
+        maxWidth: calc.maxWidth
+      })
+
+      if (best.blob.size > targetBytes) {
+        passesUsed = 2
+        const adjustedKbps = Math.max(
+          64,
+          Math.floor(calc.videoBitrateKbps * (targetBytes / best.blob.size) * 0.85)
+        )
+        const tightenedWidth =
+          adjustedKbps < 140 ? 240 : adjustedKbps < 260 ? 360 : calc.maxWidth
+        const attempt = await runPass(2, {
+          label: `Refining bitrate (${adjustedKbps} kbps)`,
+          videoBitrateKbps: adjustedKbps,
+          audioBitrateKbps: includeAudio ? Math.min(calc.audioBitrateKbps, 64) : 0,
+          maxWidth: tightenedWidth
+        })
+        if (attempt.blob.size < best.blob.size) {
+          best = attempt
+        }
+      }
+    }
 
     // Clean previous URL if existing
     if (item.convertedUrl) {
       URL.revokeObjectURL(item.convertedUrl)
     }
 
-    const blob = new Blob([outData as unknown as BlobPart], { type: mime })
-    const url = URL.createObjectURL(blob)
-
-    item.convertedBlob = blob
+    const url = URL.createObjectURL(best.blob)
+    item.convertedBlob = best.blob
     item.convertedUrl = url
-    item.convertedSize = blob.size
+    item.convertedSize = best.blob.size
     item.status = 'done'
     item.progress = 100
+    item.statusDetail = undefined
+
+    if (targetBytes !== null && !isAudioOnly) {
+      if (best.blob.size <= targetBytes) {
+        item.targetSizeExceeded = false
+        item.resultNote = `Fitted under ${formatFileSize(targetBytes)} (${formatFileSize(best.blob.size)} in ${passesUsed} pass${passesUsed > 1 ? 'es' : ''}) · ${best.summary}`
+      } else {
+        item.targetSizeExceeded = true
+        item.resultNote = `Best fit: ${formatFileSize(best.blob.size)} (target ${formatFileSize(targetBytes)}) · ${best.summary} — try trimming duration or increasing speed.`
+      }
+    } else {
+      item.resultNote = `Encoded · ${best.summary}`
+    }
 
     engineStatusText.value = 'WebAssembly Engine Ready'
-    showToast(`Converted: ${item.name} ➔ ${outExt.toUpperCase()}`, 'success')
+    showToast(
+      `Converted: ${item.name} ➔ ${outExt.toUpperCase()} (${formatFileSize(best.blob.size)})`,
+      item.targetSizeExceeded ? 'info' : 'success'
+    )
   } catch (err: unknown) {
     item.status = 'error'
+    item.statusDetail = undefined
     const errorMsg = err instanceof Error ? err.message : String(err)
     item.errorMessage = errorMsg || 'Conversion failed'
     engineStatusText.value = 'Engine Ready (Last job encountered error)'
@@ -803,8 +969,15 @@ onUnmounted(() => {
                 v-model="selectedItem.trimEnabled" 
                 type="checkbox" 
                 class="cyber-checkbox"
+                @change="onTrimToggle(selectedItem)"
               />
               <label for="trim-toggle" class="card-title">✂️ Trim Clip Duration</label>
+            </div>
+            <div class="trim-quick-pills">
+              <button type="button" class="quick-pill" @click="applyQuickTrim(selectedItem, 2)">First 2s</button>
+              <button type="button" class="quick-pill" @click="applyQuickTrim(selectedItem, 3)">First 3s</button>
+              <button type="button" class="quick-pill" @click="applyQuickTrim(selectedItem, 5)">First 5s</button>
+              <button v-if="selectedItem.trimEnabled" type="button" class="quick-pill ghost" @click="applyQuickTrim(selectedItem, null)">Full</button>
             </div>
             <span v-if="selectedItem.trimEnabled" class="trim-summary-badge">
               Active Range: {{ formatTime(selectedItem.trimStart) }} ➔ {{ formatTime(selectedItem.trimEnd) }} 
@@ -851,6 +1024,25 @@ onUnmounted(() => {
             <span class="card-title">⚙️ Output Settings & Target Format</span>
           </div>
 
+          <!-- One-Click Size & Discord Presets -->
+          <div class="setting-group">
+            <label class="setting-label">QUICK SIZE & DISCORD PRESETS:</label>
+            <div class="quick-presets-row">
+              <button type="button" class="preset-chip" @click="applyQuickPreset(selectedItem, 'discord-gif-512')">
+                👾 Discord GIF ≤ 512 KB
+              </button>
+              <button type="button" class="preset-chip" @click="applyQuickPreset(selectedItem, 'discord-emoji-256')">
+                😀 Discord Emoji ≤ 256 KB
+              </button>
+              <button type="button" class="preset-chip" @click="applyQuickPreset(selectedItem, 'compact-webp-512')">
+                🖼️ Compact WebP ≤ 512 KB
+              </button>
+              <button type="button" class="preset-chip" @click="applyQuickPreset(selectedItem, 'discord-video-10mb')">
+                🎬 Discord Video ≤ 10 MB
+              </button>
+            </div>
+          </div>
+
           <!-- Format Picker -->
           <div class="setting-group">
             <label class="setting-label">TARGET FORMAT:</label>
@@ -873,7 +1065,7 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- Settings Row (Quality, Scale, Audio) -->
+          <!-- Primary Settings Row (Quality, Scale, Target Size, Audio) -->
           <div class="settings-two-col">
             <!-- Quality Preset -->
             <div class="setting-col">
@@ -881,10 +1073,10 @@ onUnmounted(() => {
               <select v-model="selectedItem.quality" class="cyber-select">
                 <option value="balanced">Balanced (Optimal Quality / File Size)</option>
                 <option value="high">High Fidelity (Visually Lossless, larger file)</option>
-                <option value="small">Small File / Discord (Compressed for sharing)</option>
+                <option value="small">Small File / Discord (Compact FPS, palette & bitrate)</option>
                 <option
                   value="remux"
-                  :disabled="selectedItem.isAnimatedImage || ['gif', 'webp'].includes(selectedItem.targetFormat)"
+                  :disabled="!canUseRemux(selectedItem)"
                 >
                   Lightning Remux (Stream copy, instant finish)
                 </option>
@@ -896,11 +1088,42 @@ onUnmounted(() => {
               <label class="setting-label">RESOLUTION SCALE:</label>
               <select v-model="selectedItem.resolution" class="cyber-select">
                 <option value="original">Original Resolution (100%)</option>
-                <option value="1080p">1080p (Full HD - max 1920x1080)</option>
-                <option value="720p">720p (HD - max 1280x720)</option>
-                <option value="480p">480p (SD - max 854x480)</option>
-                <option value="360p">360p (Mobile - max 640x360)</option>
+                <option value="1080p">1080p (Full HD - max 1920px)</option>
+                <option value="720p">720p (HD - max 1280px)</option>
+                <option value="480p">480p (SD - max 854px / GIF 480px)</option>
+                <option value="360p">360p (Mobile - max 640px / GIF 360px)</option>
+                <option value="320px">320px (Discord Sticker / Compact GIF)</option>
+                <option value="240px">240px (Ultra Compact GIF)</option>
+                <option value="160px">160px (Avatar / Mini GIF)</option>
+                <option value="128px">128px (Discord Emoji)</option>
               </select>
+            </div>
+
+            <!-- Target File Size Auto-Fit -->
+            <div v-if="!['mp3', 'wav', 'aac'].includes(selectedItem.targetFormat)" class="setting-col">
+              <label class="setting-label">🎯 TARGET MAX FILE SIZE (AUTO-FIT):</label>
+              <div class="target-size-row">
+                <select v-model="selectedItem.targetSizePreset" class="cyber-select flex-1">
+                  <option value="none">No Size Limit (Single Pass)</option>
+                  <option value="256kb">≤ 256 KB (Discord Emoji)</option>
+                  <option value="512kb">≤ 512 KB (Discord Sticker / GIF)</option>
+                  <option value="1mb">≤ 1 MB (Chat / Forum GIF)</option>
+                  <option value="2mb">≤ 2 MB (Social Media GIF)</option>
+                  <option value="8mb">≤ 8 MB (Discord Classic)</option>
+                  <option value="10mb">≤ 10 MB (Discord Standard)</option>
+                  <option value="custom">Custom Limit (KB)</option>
+                </select>
+                <input
+                  v-if="selectedItem.targetSizePreset === 'custom'"
+                  v-model.number="selectedItem.customTargetKB"
+                  type="number"
+                  min="32"
+                  max="204800"
+                  step="32"
+                  class="time-input custom-kb-input"
+                  aria-label="Custom target size in KB"
+                />
+              </div>
             </div>
 
             <!-- Audio Mode -->
@@ -913,6 +1136,70 @@ onUnmounted(() => {
             </div>
           </div>
 
+          <!-- Compression & Size Optimization Controls -->
+          <div class="optimization-panel">
+            <span class="setting-label">COMPRESSION & SIZE TUNING (FPS · SPEED · CROP{{ selectedItem.targetFormat === 'gif' ? ' · GIF PALETTE' : '' }}):</span>
+            <div class="settings-two-col">
+              <div v-if="!['mp3', 'wav', 'aac'].includes(selectedItem.targetFormat)" class="setting-col">
+                <label class="setting-label">FRAME RATE (FPS):</label>
+                <select v-model.number="selectedItem.fps" class="cyber-select">
+                  <option :value="0">Auto (Use Preset)</option>
+                  <option :value="20">20 fps (Smooth)</option>
+                  <option :value="15">15 fps (High GIF/WebP)</option>
+                  <option :value="12">12 fps (Standard GIF)</option>
+                  <option :value="10">10 fps (Compact)</option>
+                  <option :value="8">8 fps (Discord Friendly)</option>
+                  <option :value="6">6 fps (Ultra Light)</option>
+                  <option :value="5">5 fps (Minimum)</option>
+                </select>
+              </div>
+
+              <div class="setting-col">
+                <label class="setting-label">PLAYBACK SPEED:</label>
+                <select v-model.number="selectedItem.speed" class="cyber-select">
+                  <option :value="0.75">0.75× (Slow Motion)</option>
+                  <option :value="1">1× (Normal Speed)</option>
+                  <option :value="1.25">1.25× (Faster · -20% frames)</option>
+                  <option :value="1.5">1.5× (Fast · -33% frames)</option>
+                  <option :value="2">2× (Double · -50% frames)</option>
+                </select>
+              </div>
+
+              <div v-if="!['mp3', 'wav', 'aac'].includes(selectedItem.targetFormat)" class="setting-col">
+                <label class="setting-label">SPATIAL CROP:</label>
+                <select v-model="selectedItem.cropMode" class="cyber-select">
+                  <option value="none">No Crop (Original Aspect)</option>
+                  <option value="square">1:1 Square (Center — Emoji/Avatar)</option>
+                  <option value="16:9">16:9 Widescreen (Center)</option>
+                  <option value="9:16">9:16 Vertical (Center)</option>
+                </select>
+              </div>
+
+              <div v-if="selectedItem.targetFormat === 'gif'" class="setting-col">
+                <label class="setting-label">GIF COLOR PALETTE:</label>
+                <select v-model.number="selectedItem.gifColors" class="cyber-select">
+                  <option :value="0">Auto (Use Preset)</option>
+                  <option :value="256">256 Colors (Max Detail)</option>
+                  <option :value="128">128 Colors (Balanced)</option>
+                  <option :value="64">64 Colors (Discord Compact)</option>
+                  <option :value="48">48 Colors (Light)</option>
+                  <option :value="32">32 Colors (Very Light)</option>
+                  <option :value="16">16 Colors (Minimal)</option>
+                </select>
+              </div>
+
+              <div v-if="selectedItem.targetFormat === 'gif'" class="setting-col">
+                <label class="setting-label">GIF DITHERING:</label>
+                <select v-model="selectedItem.gifDither" class="cyber-select">
+                  <option value="bayer_low">Balanced Bayer (Compact & Crisp)</option>
+                  <option value="none">None (Smallest Size · Ideal UI/Anime)</option>
+                  <option value="bayer">Sharp Bayer (Richer Gradients)</option>
+                  <option value="sierra2_4a">Smooth Sierra (Best Gradients, Larger)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
           <!-- Action & Progress Bar -->
           <div class="action-footer">
             <div v-if="selectedItem.status === 'error' && selectedItem.errorMessage" class="error-banner">
@@ -920,12 +1207,21 @@ onUnmounted(() => {
               <span>{{ selectedItem.errorMessage }}</span>
             </div>
 
+            <div
+              v-if="selectedItem.status === 'done' && selectedItem.resultNote"
+              class="result-note-banner"
+              :class="{ warning: selectedItem.targetSizeExceeded }"
+            >
+              <span>{{ selectedItem.targetSizeExceeded ? '⚠️' : '✅' }}</span>
+              <span>{{ selectedItem.resultNote }}</span>
+            </div>
+
             <div v-if="selectedItem.status === 'converting'" class="progress-container">
               <div class="progress-bar-track">
                 <div class="progress-bar-fill" :style="{ width: `${selectedItem.progress}%` }"></div>
               </div>
               <div class="progress-label-row">
-                <span>Transcoding with WebAssembly...</span>
+                <span>{{ selectedItem.statusDetail || 'Transcoding with WebAssembly...' }}</span>
                 <span class="pct">{{ selectedItem.progress }}%</span>
               </div>
             </div>
@@ -1573,6 +1869,97 @@ onUnmounted(() => {
   color: #fca5a5;
   font-size: 0.78rem;
   line-height: 1.4;
+}
+
+.result-note-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 6px;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  color: #6ee7b7;
+  font-size: 0.76rem;
+  line-height: 1.4;
+}
+
+.result-note-banner.warning {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+}
+
+.trim-quick-pills,
+.quick-presets-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.quick-pill {
+  background: #141b2b;
+  border: 1px solid #23304a;
+  color: #cbd5e1;
+  border-radius: 5px;
+  padding: 3px 8px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.quick-pill:hover {
+  border-color: #ff1e42;
+  color: #ffffff;
+}
+
+.quick-pill.ghost {
+  border-color: #334155;
+  color: #94a3b8;
+}
+
+.preset-chip {
+  background: rgba(255, 30, 66, 0.08);
+  border: 1px solid rgba(255, 30, 66, 0.32);
+  color: #f8fafc;
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.preset-chip:hover {
+  background: rgba(255, 30, 66, 0.2);
+  border-color: #ff1e42;
+}
+
+.target-size-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.flex-1 {
+  flex: 1;
+  min-width: 0;
+}
+
+.custom-kb-input {
+  width: 96px;
+  flex-shrink: 0;
+}
+
+.optimization-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: #0c1017;
+  border: 1px solid #1c2638;
+  border-radius: 8px;
 }
 
 .progress-container {
